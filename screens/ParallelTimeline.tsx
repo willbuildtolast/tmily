@@ -4,7 +4,7 @@ import { format, toZonedTime } from 'date-fns-tz';
 import { getSession } from '../utils/api';
 import { TimeSession } from '../utils/urlState';
 
-// Standardized Timezone List with Codes/Acronyms
+// Standardized Timezone List w/ Codes
 const PRESET_TIMEZONES = [
     { code: 'UTC', label: 'Coordinated Universal Time', iana: 'Etc/UTC' },
     { code: 'GMT', label: 'Greenwich Mean Time', iana: 'Europe/London' },
@@ -43,8 +43,86 @@ const PRESET_TIMEZONES = [
     { code: 'ART', label: 'Argentina Time', iana: 'America/Argentina/Buenos_Aires' },
 ];
 
-const PX_PER_HOUR = 60; // More compact
+const PX_PER_HOUR = 60;
 const PX_PER_MS = PX_PER_HOUR / (60 * 60 * 1000);
+const LONG_PRESS_DELAY = 500; // ms
+
+// --- Tutorial Component ---
+const TutorialOverlay: React.FC<{ onComplete: () => void }> = ({ onComplete }) => {
+    const [step, setStep] = useState(0);
+
+    const steps = [
+        {
+            title: "Welcome to Tmily!",
+            desc: "Let's quickly show you how to find the perfect meeting time across timezones.",
+            icon: "waving_hand"
+        },
+        {
+            title: "Check Your Timezone",
+            desc: "The times you see are automatically converted to YOUR local time. Tap 'Viewing In' to change it if needed.",
+            icon: "public",
+            highlight: "timezone-btn"
+        },
+        {
+            title: "Find Available Slots",
+            desc: "Green blocks show when everyone is free. Tap or drag on these blocks to select a specific time.",
+            icon: "event_available",
+            highlight: "timeline-area"
+        },
+        {
+            title: "Pro Tip: Mobile Selection",
+            desc: "On mobile/touch devices, LONG PRESS on a slot to start selecting, then drag to adjust the duration.",
+            icon: "touch_app"
+        },
+        {
+            title: "Copy & Share",
+            desc: "Once you've picked a time, the details appear at the bottom. Tapping 'Copy' gives you a formatted message ready to send!",
+            icon: "content_copy",
+            highlight: "bottom-sheet"
+        }
+    ];
+
+    const currentStep = steps[step];
+
+    const handleNext = () => {
+        if (step < steps.length - 1) {
+            setStep(step + 1);
+        } else {
+            onComplete();
+        }
+    };
+
+    return (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm animate-fade-in p-6">
+            <div className="bg-white dark:bg-surface-dark rounded-3xl shadow-2xl max-w-sm w-full overflow-hidden flex flex-col animate-fade-in-up">
+                <div className="p-8 flex flex-col items-center text-center gap-4">
+                    <div className="w-16 h-16 rounded-full bg-primary/20 flex items-center justify-center text-primary-dark dark:text-primary mb-2">
+                        <span className="material-symbols-outlined text-[32px]">{currentStep.icon}</span>
+                    </div>
+                    <h3 className="text-2xl font-bold text-charcoal dark:text-white">{currentStep.title}</h3>
+                    <p className="text-charcoal/70 dark:text-white/70 leading-relaxed">
+                        {currentStep.desc}
+                    </p>
+                </div>
+
+                <div className="p-6 bg-background-light dark:bg-black/20 flex items-center justify-between">
+                    <div className="flex gap-2">
+                        {steps.map((_, i) => (
+                            <div key={i} className={`h-2 rounded-full transition-all duration-300 ${i === step ? 'w-6 bg-primary' : 'w-2 bg-charcoal/20 dark:bg-white/20'}`} />
+                        ))}
+                    </div>
+                    <button
+                        onClick={handleNext}
+                        className="px-6 py-2.5 bg-charcoal dark:bg-white text-white dark:text-charcoal rounded-xl font-bold shadow-lg shadow-charcoal/20 active:scale-95 transition-transform"
+                    >
+                        {step === steps.length - 1 ? "Let's Go!" : "Next"}
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+};
+
 
 const ParallelTimeline: React.FC = () => {
     const navigate = useNavigate();
@@ -59,12 +137,20 @@ const ParallelTimeline: React.FC = () => {
     const [isDragSelecting, setIsDragSelecting] = useState(false);
     const [copied, setCopied] = useState(false);
 
-    // Drag Constraint State (to lock selection to available slot)
+    // Drag Constraint State
     const dragConstraints = useRef<{ min: number, max: number } | null>(null);
+
+    // Mobile Long Press State
+    const longPressTimer = useRef<NodeJS.Timeout | null>(null);
+    const isLongPressActive = useRef(false);
+    const initialTouchPos = useRef<{ x: number, y: number } | null>(null);
 
     // Timezone Modal State
     const [showTimezoneModal, setShowTimezoneModal] = useState(false);
     const [timezoneSearch, setTimezoneSearch] = useState('');
+
+    // Tutorial State
+    const [showTutorial, setShowTutorial] = useState(false);
 
     // Parse URL Data (ID or Legacy Query Param)
     useEffect(() => {
@@ -80,6 +166,19 @@ const ParallelTimeline: React.FC = () => {
         };
         fetchData();
     }, [searchParams]);
+
+    // Check Tutorial on Load
+    useEffect(() => {
+        const hasSeen = localStorage.getItem('tmily_tutorial_seen');
+        if (!hasSeen && !loading && session) {
+            setShowTutorial(true);
+        }
+    }, [loading, session]);
+
+    const handleTutorialComplete = () => {
+        setShowTutorial(false);
+        localStorage.setItem('tmily_tutorial_seen', 'true');
+    };
 
     // Derived Data: Timezone Objects
     const currentTzObj = useMemo(() => {
@@ -106,13 +205,10 @@ const ParallelTimeline: React.FC = () => {
     const groupedDays = useMemo(() => {
         if (!session || session.slots.length === 0) return [];
 
-        // 1. Map slots to their Receiver-Zoned start dates
-        // 2. Group by YYYY-MM-DD
         const groups: Record<string, { date: Date, slots: typeof session.slots, startTime: number, endTime: number, height: number, ticks: number[] }> = {};
 
         session.slots.forEach(slot => {
             const startTs = new Date(slot.start).getTime();
-            // Use receiver zone to determine "Day"
             const zonedStart = toZonedTime(startTs, receiverZone);
             const dayKey = format(zonedStart, 'yyyy-MM-dd');
 
@@ -122,18 +218,16 @@ const ParallelTimeline: React.FC = () => {
             groups[dayKey].slots.push(slot);
         });
 
-        // 3. Calculate metrics for each day
         return Object.values(groups).sort((a, b) => a.date.getTime() - b.date.getTime()).map(group => {
             const timestamps = group.slots.flatMap(s => [new Date(s.start).getTime(), new Date(s.end).getTime()]);
             const minTime = Math.min(...timestamps);
             const maxTime = Math.max(...timestamps);
 
-            // Buffer: Start 1 hour before, End 1 hour after (Compact)
             const startBuffer = 1 * 60 * 60 * 1000;
             const endBuffer = 1 * 60 * 60 * 1000;
 
             const startDate = new Date(minTime - startBuffer);
-            startDate.setMinutes(0, 0, 0); // Snap to hour
+            startDate.setMinutes(0, 0, 0);
 
             const endDate = new Date(maxTime + endBuffer);
             if (endDate.getMinutes() !== 0) {
@@ -157,27 +251,22 @@ const ParallelTimeline: React.FC = () => {
     }, [session, receiverZone]);
 
 
-    // --- Interaction Handlers ---
+    // --- Interaction Handlers (Refined for Mobile) ---
 
-    const handlePointerDown = (e: React.PointerEvent, dayMetrics: any) => {
-        e.stopPropagation();
-        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-        const y = e.clientY - rect.top;
-
+    const startSelection = (y: number, dayMetrics: any, target: Element, pointerId: number) => {
         const rawTime = dayMetrics.startTime + (y / PX_PER_MS);
 
-        // Check if interaction is inside an available slot
         const clickedSlot = dayMetrics.slots.find((slot: any) => {
             const s = new Date(slot.start).getTime();
             const e = new Date(slot.end).getTime();
             return rawTime >= s && rawTime <= e;
         });
 
-        if (!clickedSlot) return; // Ignore clicks on unavailable times
+        if (!clickedSlot) return;
 
-        // Find contiguous range of available slots (merged together)
+        // Vibrate if available (haptic feedback for long press)
+        if (navigator.vibrate) navigator.vibrate(50);
 
-        // 1. Sort current day's slots
         const sortedDaySlots = [...dayMetrics.slots].sort((a: any, b: any) =>
             new Date(a.start).getTime() - new Date(b.start).getTime()
         );
@@ -186,12 +275,10 @@ const ParallelTimeline: React.FC = () => {
         let minTime = new Date(clickedSlot.start).getTime();
         let maxTime = new Date(clickedSlot.end).getTime();
 
-        // 2. Expand backwards
         for (let i = clickedIndex - 1; i >= 0; i--) {
             const prev = sortedDaySlots[i];
             const prevEnd = new Date(prev.end).getTime();
             const currStart = minTime;
-            // Check if contiguous (within 1 second tolerance)
             if (Math.abs(currStart - prevEnd) <= 1000) {
                 minTime = new Date(prev.start).getTime();
             } else {
@@ -199,7 +286,6 @@ const ParallelTimeline: React.FC = () => {
             }
         }
 
-        // 3. Expand forwards
         for (let i = clickedIndex + 1; i < sortedDaySlots.length; i++) {
             const next = sortedDaySlots[i];
             const nextStart = new Date(next.start).getTime();
@@ -211,42 +297,83 @@ const ParallelTimeline: React.FC = () => {
             }
         }
 
-        // Set constraints for this drag session based on contiguous block
         dragConstraints.current = { min: minTime, max: maxTime };
-
-        // Snap to 15m
         const step = 15 * 60 * 1000;
         const t = Math.round(rawTime / step) * step;
-
-        // Clamp start to the slot boundaries
         const clampedStart = Math.max(minTime, Math.min(maxTime, t));
 
-        (e.target as Element).setPointerCapture(e.pointerId);
+        target.setPointerCapture(pointerId);
         setIsDragSelecting(true);
         setSelection({ start: clampedStart, end: clampedStart });
     };
 
-    const handlePointerMove = (e: React.PointerEvent, dayMetrics: any) => {
-        if (!isDragSelecting || !selection || !dragConstraints.current) return;
+    const handlePointerDown = (e: React.PointerEvent, dayMetrics: any) => {
+        e.stopPropagation(); // Prevent parent scrolling interference if needed (usually defaults allow it)
         const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
         const y = e.clientY - rect.top;
+
+        // Desktop: Instant select
+        // Mobile: Long press required
+        const isTouch = e.pointerType === 'touch';
+
+        if (isTouch) {
+            initialTouchPos.current = { x: e.clientX, y: e.clientY };
+            isLongPressActive.current = false;
+
+            // Start Long Press Timer
+            longPressTimer.current = setTimeout(() => {
+                isLongPressActive.current = true;
+                startSelection(y, dayMetrics, e.target as Element, e.pointerId);
+            }, LONG_PRESS_DELAY);
+        } else {
+            // Mouse behavior: immediate selection
+            startSelection(y, dayMetrics, e.target as Element, e.pointerId);
+        }
+    };
+
+    const handlePointerMove = (e: React.PointerEvent, dayMetrics: any) => {
+        // Mobile: Detect Scroll vs Hold
+        if (e.pointerType === 'touch' && !isDragSelecting && initialTouchPos.current) {
+            const moveX = Math.abs(e.clientX - initialTouchPos.current.x);
+            const moveY = Math.abs(e.clientY - initialTouchPos.current.y);
+
+            // If moved significantly before timer fires, cancel timer (it's a scroll)
+            if (moveX > 10 || moveY > 10) {
+                if (longPressTimer.current) clearTimeout(longPressTimer.current);
+            }
+        }
+
+        if (!isDragSelecting || !selection || !dragConstraints.current) return;
+
+        // Use clientY relative to the container for updates
+        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        const y = e.clientY - rect.top;
+
+        // Auto-scroll logic could go here, but omitted for simplicity
 
         const rawTime = dayMetrics.startTime + (y / PX_PER_MS);
         const step = 15 * 60 * 1000;
         let t = Math.round(rawTime / step) * step;
 
-        // Clamp time to the constrained slot
         t = Math.max(dragConstraints.current.min, Math.min(dragConstraints.current.max, t));
 
         setSelection(prev => prev ? { ...prev, end: t } : null);
     };
 
     const handlePointerUp = (e: React.PointerEvent) => {
-        setIsDragSelecting(false);
-        dragConstraints.current = null;
-        (e.target as Element).releasePointerCapture(e.pointerId);
-        if (selection && selection.end < selection.start) {
-            setSelection({ start: selection.end, end: selection.start });
+        if (longPressTimer.current) clearTimeout(longPressTimer.current);
+        initialTouchPos.current = null;
+
+        if (isDragSelecting) {
+            setIsDragSelecting(false);
+            dragConstraints.current = null;
+            try {
+                (e.target as Element).releasePointerCapture(e.pointerId);
+            } catch (err) { /* ignore if lost capture */ }
+
+            if (selection && selection.end < selection.start) {
+                setSelection({ start: selection.end, end: selection.start });
+            }
         }
     };
 
@@ -321,6 +448,8 @@ const ParallelTimeline: React.FC = () => {
     return (
         <div className="relative flex h-full min-h-screen w-full flex-col overflow-hidden max-w-md md:max-w-full mx-auto bg-background-light dark:bg-background-dark font-display text-charcoal dark:text-white md:px-8 md:py-8">
 
+            {showTutorial && <TutorialOverlay onComplete={handleTutorialComplete} />}
+
             {/* Desktop Wrapper */}
             <div className="md:max-w-6xl md:mx-auto md:w-full md:bg-surface-light md:dark:bg-surface-dark md:rounded-3xl md:shadow-2xl md:overflow-hidden md:flex md:flex-col md:h-[85vh]">
 
@@ -349,7 +478,7 @@ const ParallelTimeline: React.FC = () => {
                     </div>
 
                     {/* Redesigned Timezone Control Bar */}
-                    <div className="px-4 pb-4 md:px-6 md:pb-6">
+                    <div className="px-4 pb-4 md:px-6 md:pb-6" id="timezone-btn">
                         <button
                             onClick={() => setShowTimezoneModal(true)}
                             className="w-full flex items-center justify-between bg-white dark:bg-black/20 rounded-xl px-4 py-3 shadow-sm border border-black/5 dark:border-white/5 active:scale-[0.99] transition-transform hover:border-black/10 dark:hover:border-white/10"
@@ -371,7 +500,7 @@ const ParallelTimeline: React.FC = () => {
                     </div>
                 </header>
 
-                <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+                <div className="flex-1 flex flex-col md:flex-row overflow-hidden" id="timeline-area">
                     {/* 2. Horizontal Scroll Area for Days (Snap + Visuals) */}
                     <div className="flex-1 w-full overflow-x-auto overflow-y-hidden bg-[#E6E4DF] dark:bg-black/20 snap-x snap-mandatory md:bg-transparent md:dark:bg-transparent">
                         <div className="flex gap-4 px-4 py-6 h-full items-start md:p-6 md:gap-6">
@@ -569,7 +698,7 @@ const ParallelTimeline: React.FC = () => {
                     </div>
 
                     {/* 4. Bottom Sheet (Desktop: Sidebar) */}
-                    <div className="bg-surface-light dark:bg-surface-dark rounded-t-3xl shadow-[0_-4px_20px_rgba(0,0,0,0.1)] p-6 z-30 md:w-[350px] md:rounded-none md:border-l md:border-charcoal/5 md:bg-white md:dark:bg-black/10">
+                    <div className="bg-surface-light dark:bg-surface-dark rounded-t-3xl shadow-[0_-4px_20px_rgba(0,0,0,0.1)] p-6 z-30 md:w-[350px] md:rounded-none md:border-l md:border-charcoal/5 md:bg-white md:dark:bg-black/10" id="bottom-sheet">
                         {!selection ? (
                             <div className="text-center py-2 opacity-50 flex flex-col items-center justify-center h-full">
                                 <span className="material-symbols-outlined text-4xl mb-2 opacity-30">touch_app</span>
